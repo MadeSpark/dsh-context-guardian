@@ -1,0 +1,7 @@
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
+
+# 验证用的一次性依赖
+verification/browser-deps/node_modules/

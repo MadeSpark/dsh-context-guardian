@@ -1,0 +1,4 @@
+# dsh-context-guardian: one Host row; the same package also ships the browser half.
+- insert:
+    - id: dsh-context-guardian
+      name: '@local/dsh-context-guardian'
