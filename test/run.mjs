@@ -26,8 +26,10 @@ const fakeCtx = (agents, pressures) => ({
 
 __resetForTests()
 eq(judge({ contextWindow: 256000, projectedTokens: 100000 }).over, false, 'below threshold safe')
-eq(judge({ contextWindow: 256000, projectedTokens: Math.ceil(256000 * DEFAULTS.tripRatio) }).reason, 'trip-ratio', '95% trips')
-eq(judge({ contextWindow: 256000, pressureTokens: 256000 }).reason, 'hard-ceiling', '100% hard ceiling')
+eq(DEFAULTS.tripRatio, 1, 'default threshold is the full window')
+eq(judge({ contextWindow: 256000, projectedTokens: Math.ceil(256000 * 0.95) }).over, false, '95% is safe')
+eq(judge({ contextWindow: 256000, pressureTokens: 256000 }).over, false, 'exact 100% is safe')
+eq(judge({ contextWindow: 256000, pressureTokens: 256001 }).reason, 'hard-ceiling', 'strictly over 100% trips')
 const inc = judge({ contextWindow: 256000, projectedTokens: 700000, pressureTokens: 699000 })
 eq(inc.over, true, '7eab72c4 shape over')
 eq(inc.reason, 'hard-ceiling', 'incident reason')

@@ -66,14 +66,21 @@ test('judge: below threshold is safe', () => {
   assert.ok(Math.abs(v.ratio - 100000 / 256000) < 1e-9)
 })
 
-test('judge: at 95% trips by ratio', () => {
-  const v = judge({ contextWindow: 256000, projectedTokens: Math.ceil(256000 * DEFAULTS.tripRatio) })
-  assert.equal(v.over, true)
-  assert.equal(v.reason, 'trip-ratio')
+test('judge: 95% is safe under the default full-window threshold', () => {
+  const v = judge({ contextWindow: 256000, projectedTokens: Math.ceil(256000 * 0.95) })
+  assert.equal(v.over, false)
+  assert.equal(v.reason, undefined)
 })
 
-test('judge: at 100% trips by hard ceiling', () => {
+test('judge: reaching exactly 100% does not trip', () => {
   const v = judge({ contextWindow: 256000, pressureTokens: 256000 })
+  assert.equal(v.over, false)
+  assert.equal(v.reason, undefined)
+  assert.equal(v.ratio, 1)
+})
+
+test('judge: strictly above 100% trips by hard ceiling', () => {
+  const v = judge({ contextWindow: 256000, pressureTokens: 256001 })
   assert.equal(v.over, true)
   assert.equal(v.reason, 'hard-ceiling')
 })
@@ -278,11 +285,43 @@ test('patrol: never cancels while Harness compaction is in flight', () => {
   assert.equal(a._cancels.length, 1, 'still over after compaction ended: stop as usual')
 })
 
-test('patrol: an abandoned compaction/start does not shield the session forever', () => {
+test('patrol: parked over-100% session is not re-cancelled for activity during compaction', () => {
+  const a = withLog(fakeAgent('a', undefined, { status: 'running' }), [ev('request/context', GPT)])
+  const ctx = fakeCtx([a], { a: { contextWindow: 262144, projectedTokens: 790112 } })
+  patrol(ctx)
+  assert.equal(a._cancels.length, 1)
+  a.status = 'idle'; patrol(ctx)
+  a.status = 'running'
+  a.session.events.push(ev('compaction/start', { compactionId: 'c1' }))
+  patrol(ctx)
+  assert.equal(a._cancels.length, 1, 'new activity during compaction is not cancelled')
+  assert.equal(snapshot(ctx)[0].compacting, true)
+  a.session.events.push(ev('compaction/end', { compactionId: 'c1' }))
+  patrol(ctx)
+  assert.equal(a._cancels.length, 2, 'still over after compaction ends: new activity stops as usual')
+})
+
+test('patrol: a long-running compaction still shields a session over 100%', () => {
   const old = Date.now() - 10 * 60 * 1000
   const a = withLog(fakeAgent('a', undefined, { status: 'running' }), [ev('request/context', GPT), ev('compaction/start', { compactionId: 'c1' }, old)])
   const ctx = fakeCtx([a], { a: { contextWindow: 262144, projectedTokens: 790112 } })
   patrol(ctx)
+  assert.equal(a._cancels.length, 0, 'slow summarization is still compaction in flight')
+  assert.equal(snapshot(ctx)[0].compacting, true)
+  a.session.events.push(ev('compaction/end', { compactionId: 'c1' }))
+  patrol(ctx)
   assert.equal(a._cancels.length, 1)
 })
 
+test('patrol: a later session/end-seed boundary retires an older unmatched compaction/start', () => {
+  const old = Date.now() - 10 * 60 * 1000
+  const a = withLog(fakeAgent('a', undefined, { status: 'running' }), [
+    ev('request/context', GPT),
+    ev('compaction/start', { compactionId: 'c1' }, old),
+    ev('session/end-seed'),
+  ])
+  const ctx = fakeCtx([a], { a: { contextWindow: 262144, projectedTokens: 790112 } })
+  assert.equal(inspectRoute(a).compacting, false)
+  patrol(ctx)
+  assert.equal(a._cancels.length, 1)
+})

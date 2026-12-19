@@ -9,7 +9,7 @@ const esbuild = require('../verification/browser-deps/node_modules/esbuild');
 (async () => {
  const react = esbuild.buildSync({stdin:{contents:"import * as React from 'react'; import * as ReactDOM from 'react-dom'; import {createRoot} from 'react-dom/client'; window.__react=React; window.__reactDOM=ReactDOM; window.__createRoot=createRoot;",resolveDir:path.join(root,'verification/browser-deps')},bundle:true,write:false,format:'iife',define:{'process.env.NODE_ENV':'"development"'}}).outputFiles[0].text;
  let trip = null, releases = 0, failStatus = false, saves = [], compactJob = null, compactCalls = 0;
- let guardConfig = {tripRatio:0.95,hardCeiling:true,compaction:{mode:'off',provider:'',model:''}};
+ let guardConfig = {tripRatio:1,hardCeiling:true,compaction:{mode:'off',provider:'',model:''}};
  const server = http.createServer((req,res) => {
   const route = req.url.split('?')[0];
   if(route==='/react.js'){res.setHeader('Content-Type','text/javascript');res.end(react);return;}

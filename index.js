@@ -1,5 +1,5 @@
 /**
- * dsh-context-guardian — Host half (v1.3.0).
+ * dsh-context-guardian — Host half (v1.4.0).
  *
  * Watches every live Agent's context occupancy against the context window of
  * the route that last served a request, and force-stops a session that is
@@ -22,10 +22,12 @@
  *      longer over the line. While it is still over, new activity after an
  *      idle period is cancelled once per activity, never repeatedly inside one
  *      turn. This polling policy is not a synchronous provider-dispatch gate.
- *   3. The guard never judges against a stale window: after the user selects
- *      another provider/model, the recorded window still belongs to the last
- *      routed request, so the guard stands down until a request refreshes it.
- *      It also never cancels while Harness compaction is in flight.
+ *   3. The guard only stops a session whose occupancy is strictly above 100%
+ *      of its context window by default. It never judges against a stale
+ *      window: after the user selects another provider/model, the recorded
+ *      window still belongs to the last routed request, so the guard stands
+ *      down until a request refreshes it. It also never cancels while Harness
+ *      compaction is in flight, even if the session is already over 100%.
  *   4. Optional compaction model: when configured, compaction summarization
  *      requests (`llm/stream` with purpose "compaction") are routed to the
  *      user's model, either always or only when the context no longer fits the
@@ -52,12 +54,13 @@ export const ROUTES_ROUTE = '/api/dsh-context-guardian.routes'
 export const COMPACT_ROUTE = '/api/dsh-context-guardian.compact'
 
 /**
- * Default thresholds. tripRatio is the share of the context window at which
- * the guard fires; hardCeiling trips any request at or above 100% regardless
- * of ratio configuration.
+ * Default thresholds. The guard fires only when occupancy is strictly above
+ * the full context window (100%). tripRatio and hardCeiling remain in the
+ * settings schema for compatibility, fixed at 1 and true: earlier thresholds
+ * cannot be configured, and reaching exactly 100% is not an overflow.
  */
 export const DEFAULTS = {
-  tripRatio: 0.95,
+  tripRatio: 1,
   hardCeiling: true,
   pollMs: 4000,
 }
@@ -156,14 +159,14 @@ export function parseConfigPatch(value, base) {
   const next = { tripRatio: base.tripRatio, hardCeiling: base.hardCeiling, compaction: { ...base.compaction } }
   if (value.tripRatio !== undefined) {
     const v = value.tripRatio
-    if (typeof v !== 'number' || !Number.isFinite(v) || v <= 0 || v > 1) {
-      return bad('config/invalid-ratio', '警戒比例必须是 (0, 1] 之间的数字')
+    if (typeof v !== 'number' || !Number.isFinite(v) || v !== 1) {
+      return bad('config/invalid-ratio', 'tripRatio 固定为 1：只有严格超过上下文窗口 100% 才会拦截')
     }
-    next.tripRatio = v
+    next.tripRatio = 1
   }
   if (value.hardCeiling !== undefined) {
-    if (typeof value.hardCeiling !== 'boolean') return bad('config/invalid-ceiling', 'hardCeiling 必须是布尔值')
-    next.hardCeiling = value.hardCeiling
+    if (value.hardCeiling !== true) return bad('config/invalid-ceiling', 'hardCeiling 固定为 true：超过 100% 必须拦截')
+    next.hardCeiling = true
   }
   if (value.compaction !== undefined) {
     const c = asRecord(value.compaction)
@@ -190,6 +193,12 @@ function loadSettings() {
   try {
     const record = asRecord(JSON.parse(fs.readFileSync(settingsPath(), 'utf8')))
     if (record === undefined) return
+    // Migrate v1.3.x settings: an earlier warning ratio or disabled ceiling
+    // can no longer lower the fixed strict-over-100% interception rule.
+    if (typeof record.tripRatio === 'number' && Number.isFinite(record.tripRatio) && record.tripRatio > 0 && record.tripRatio < 1) {
+      record.tripRatio = 1
+    }
+    if (record.hardCeiling === false) record.hardCeiling = true
     const parsed = parseConfigPatch(record, config)
     if (!parsed.ok) return
     Object.assign(config, parsed.next)
@@ -273,9 +282,6 @@ export function measuredTokens(ctx, agent) {
 const SCAN_CAP = 6000
 /** Newest events scanned when listing recently used routes. */
 const ROUTE_SCAN_CAP = 40000
-/** A compaction/start older than this without an end is treated as abandoned. */
-const COMPACTION_GRACE_MS = 3 * 60 * 1000
-
 /**
  * Inspect the tail of one session log (back to its latest request/context):
  *  - staleRoute: the user selected a different provider/model AFTER the last
@@ -284,11 +290,13 @@ const COMPACTION_GRACE_MS = 3 * 60 * 1000
  *    judging against it can deadlock a session whose cancelled turns never
  *    reach the provider.
  *  - compacting: Harness compaction is in flight (compaction/start with no
- *    later compaction/end). Cancelling then would abort the very repair that
- *    can bring the session back under the line.
+ *    later compaction/end, unless a session/end-seed boundary retired an older
+ *    lifecycle). Cancelling then would abort the very repair that can bring
+ *    the session back under the line. Mirrors DSH's durable compaction lock:
+ *    no age cutoff, because a slow summarizer is still running.
  * Any missing or unexpected shape reports "neither" (fail-open).
  */
-export function inspectRoute(agent, now = Date.now()) {
+export function inspectRoute(agent) {
   const none = { staleRoute: false, compacting: false }
   try {
     const session = agent.session
@@ -297,10 +305,14 @@ export function inspectRoute(agent, now = Date.now()) {
     if (!Number.isFinite(end) || end <= 0) return none
     let selection
     let newestCompaction
+    let seedAfterNewestCompaction = false
     for (let i = end - 1, n = 0; i >= 0 && n < SCAN_CAP; i--, n++) {
       const event = session.eventAt(i)
       if (event === undefined || event === null) continue
       if (event.type === 'request/context') break
+      if (event.type === 'session/end-seed') {
+        if (newestCompaction === undefined) seedAfterNewestCompaction = true
+      }
       if (event.type === 'model/selection' && selection === undefined) selection = event.data
       else if ((event.type === 'compaction/start' || event.type === 'compaction/end') && newestCompaction === undefined) {
         newestCompaction = event
@@ -310,8 +322,7 @@ export function inspectRoute(agent, now = Date.now()) {
     const staleRoute = selection !== undefined && routed !== undefined &&
       typeof selection.provider === 'string' && typeof selection.model === 'string' &&
       (selection.provider !== routed.provider || selection.model !== routed.model)
-    const compacting = newestCompaction?.type === 'compaction/start' &&
-      typeof newestCompaction.time === 'number' && now - newestCompaction.time < COMPACTION_GRACE_MS
+    const compacting = newestCompaction?.type === 'compaction/start' && !seedAfterNewestCompaction
     return { staleRoute, compacting }
   } catch {
     return none
@@ -355,11 +366,8 @@ export function judge(pressure) {
   if (denominator === undefined || denominator <= 0) return { over: false, reason: 'no-window' }
   if (numerator === undefined) return { over: false, reason: 'no-pressure' }
   const ratio = numerator / denominator
-  if (config.hardCeiling && numerator >= denominator) {
+  if (numerator > denominator) {
     return { over: true, numerator, denominator, ratio, reason: 'hard-ceiling' }
-  }
-  if (ratio >= config.tripRatio) {
-    return { over: true, numerator, denominator, ratio, reason: 'trip-ratio' }
   }
   return { over: false, numerator, denominator, ratio }
 }

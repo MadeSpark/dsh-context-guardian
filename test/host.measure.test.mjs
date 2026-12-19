@@ -5,7 +5,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
-  __resetForTests, apply, patrol, snapshot, measuredTokens, recentRoutes, parseConfigPatch, settingsPath,
+  __resetForTests, apply, patrol, snapshot, measuredTokens, recentRoutes, parseConfigPatch, settingsPath, DEFAULTS,
 } from '../index.js'
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'guardian-'))
@@ -49,13 +49,13 @@ beforeEach(() => {
 })
 
 test('stale post-compaction projection is overruled by DSH measurement (the df304639 case)', () => {
-  const w = world({ pressure: { contextWindow: 262144, projectedTokens: 256019 }, measured: 92100 })
+  const w = world({ pressure: { contextWindow: 262144, projectedTokens: 262200 }, measured: 92100 })
   patrol(w.ctx)
   assert.equal(w.a._cancels.length, 0)
   const row = snapshot(w.ctx, { measureFor: 'a' })[0]
   assert.equal(row.over, false)
   assert.equal(row.pressure.measuredTokens, 92100)
-  assert.equal(row.pressure.projectedTokens, 256019)
+  assert.equal(row.pressure.projectedTokens, 262200)
   assert.ok(Math.abs(row.ratio - 92100 / 262144) < 1e-9)
 })
 
@@ -69,11 +69,22 @@ test('a genuinely oversized session still trips, and the reason says what was me
 })
 
 test('without a token meter the projection decides, labelled as an estimate', () => {
-  const w = world({ pressure: { contextWindow: 262144, projectedTokens: 262000 } })
+  const w = world({ pressure: { contextWindow: 262144, projectedTokens: 262200 } })
   delete w.services.tokenMeter
   patrol(w.ctx)
   assert.equal(w.a._cancels.length, 1)
   assert.match(w.a._cancels[0].reason, /服务商用量采样估算/)
+})
+
+test('the strict 100% boundary applies to the confirmed measurement too', () => {
+  const w = world({ pressure: { contextWindow: 262144, projectedTokens: 262145 }, measured: 262144 })
+  patrol(w.ctx)
+  assert.equal(w.a._cancels.length, 0, 'measured exactly 100% is safe even when the projection is over')
+  w.state.measured = 262145
+  w.a.session.events.push({ type: 'user/message', data: {}, time: Date.now() })
+  patrol(w.ctx)
+  assert.equal(w.a._cancels.length, 1, 'measured above 100% trips')
+  assert.match(w.a._cancels[0].reason, /DSH 实时测量/)
 })
 
 test('a parked session is released as soon as the measurement drops', () => {
@@ -111,9 +122,11 @@ test('recentRoutes lists unique routes newest first', () => {
 })
 
 test('parseConfigPatch validates every field', () => {
-  const base = { tripRatio: 0.95, hardCeiling: true, compaction: { mode: 'off', provider: '', model: '' } }
+  const base = { tripRatio: DEFAULTS.tripRatio, hardCeiling: true, compaction: { mode: 'off', provider: '', model: '' } }
   assert.equal(parseConfigPatch({ tripRatio: 2 }, base).ok, false)
+  assert.equal(parseConfigPatch({ tripRatio: 0.95 }, base).ok, false)
   assert.equal(parseConfigPatch({ hardCeiling: 'yes' }, base).ok, false)
+  assert.equal(parseConfigPatch({ hardCeiling: false }, base).ok, false)
   assert.equal(parseConfigPatch({ compaction: 'x' }, base).ok, false)
   assert.equal(parseConfigPatch({ compaction: { mode: 'sometimes' } }, base).ok, false)
   assert.equal(parseConfigPatch({ compaction: { mode: 'always' } }, base).code, 'config/incomplete-compaction')
@@ -163,13 +176,31 @@ test('a setting that cannot be saved is not applied', async () => {
   try {
     const w = world()
     apply(w.ctx)
-    const res = await post(w, { tripRatio: 0.5 })
+    const res = await post(w, { compaction: { mode: 'overflow', provider: 'tx', model: 'deepseek-v4.1-flash' } })
     assert.equal(res.status, 500)
     const status = await w.routes.get('/api/dsh-context-guardian.status').fetch(new Request('http://x/s'))
-    assert.equal((await status.json()).value.config.tripRatio, 0.95)
+    assert.equal((await status.json()).value.config.compaction.mode, 'off')
   } finally {
     process.env.DSH_CONTEXT_GUARDIAN_SETTINGS = path.join(tmp, 'settings.json')
   }
+})
+
+test('legacy warning settings migrate to the fixed strict-over-100% rule', async () => {
+  fs.writeFileSync(settingsPath(), JSON.stringify({
+    version: 1,
+    tripRatio: 0.95,
+    hardCeiling: false,
+    compaction: { mode: 'always', provider: 'tx', model: 'deepseek-v4.1-flash' },
+  }))
+  const w = world()
+  apply(w.ctx)
+  const res = await w.routes.get('/api/dsh-context-guardian.status').fetch(new Request('http://x/s'))
+  const saved = (await res.json()).value.config
+  assert.equal(saved.tripRatio, 1)
+  assert.equal(saved.hardCeiling, true)
+  assert.equal(saved.compaction.mode, 'always')
+  const res2 = await post(w, { tripRatio: 0.95 })
+  assert.equal(res2.status, 400)
 })
 
 /** A fake llm whose stream runs the registered llm/stream listener, like the real waterfall. */
